@@ -1,12 +1,445 @@
 #!/usr/bin/env bash
 # hetznix — spin up ephemeral NixOS hosts on Hetzner Cloud
 #
-# Subcommands are filled in by hetznix-4uw through hetznix-b7i. This
-# bootstrap stub prints usage and exits with a clear "not yet
-# implemented" message so 'nix run hetznix' reports meaningfully
-# during development.
+# Core design:
+#   * One shared "base" snapshot holds project-agnostic NixOS (ssh,
+#     admin user, nix-flakes, minimal tooling). Rebuilt manually
+#     (`hetznix base refresh`) when nixpkgs moves.
+#   * Per-test-session: `hetznix up --flake <ref>` clones the base
+#     into a new VM (fast) and runs `nixos-rebuild --target-host`
+#     to layer the project-specific config on top.
+#   * Fallback when no base exists: full nixos-anywhere install.
+#
+# State lives under $XDG_STATE_HOME/hetznix/<name>/ with
+# server_id, ip, flake, created_at.
+#
+# Everything is tagged with hcloud labels hetznix-managed=true and
+# hetznix-name=<name> so 'list' and queries work without local state.
 
 set -euo pipefail
+
+# ---------- .env loading ----------
+
+# Load plain KEY=value pairs from a file, but never override a var
+# that is already set in the environment — so explicit env always
+# wins. Lines starting with # are comments. Double quotes around
+# values are stripped. No shell interpolation: intentionally boring.
+load_env_file() {
+  local f="$1"
+  [[ -f "$f" ]] || return 0
+  local line k v
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" != *=* ]] && continue
+    k="${line%%=*}"
+    v="${line#*=}"
+    k="${k#"${k%%[![:space:]]*}"}"  # ltrim
+    k="${k%"${k##*[![:space:]]}"}"  # rtrim
+    [[ -z "$k" ]] && continue
+    [[ -n "${!k+x}" ]] && continue   # already set: env wins
+    v="${v#\"}"; v="${v%\"}"
+    export "$k=$v"
+  done < "$f"
+}
+
+load_env_file "${XDG_CONFIG_HOME:-$HOME/.config}/hetznix/env"
+load_env_file "./.env"
+
+# ---------- defaults ----------
+
+: "${HETZNIX_TYPE:=cpx11}"
+: "${HETZNIX_LOCATION:=hel1}"
+: "${HETZNIX_IMAGE:=debian-12}"
+: "${HETZNIX_NAME:=hetznix-test}"
+: "${HETZNIX_SSH_KEY_NAME:=hetznix}"
+: "${SSH_KEY_PUBLIC:=$HOME/.ssh/id_ed25519.pub}"
+
+state_root="${XDG_STATE_HOME:-$HOME/.local/state}/hetznix"
+
+# ---------- helpers ----------
+
+die() {
+  echo "hetznix: $*" >&2
+  exit 1
+}
+
+note() {
+  echo "hetznix: $*" >&2
+}
+
+require_env() {
+  [[ -n "${!1:-}" ]] || die "environment variable $1 is not set"
+}
+
+require_file() {
+  [[ -f "$1" ]] || die "file not found: $1"
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+hc() {
+  # Wrapper for hcloud so error messages stay consistent.
+  hcloud "$@"
+}
+
+hc_json() {
+  hcloud "$@" -o json
+}
+
+state_dir() {
+  echo "$state_root/$1"
+}
+
+read_state() {
+  local name="$1" key="$2"
+  local f
+  f="$(state_dir "$name")/$key"
+  [[ -f "$f" ]] || die "no $key recorded for '$name' (was it brought up via hetznix?)"
+  cat "$f"
+}
+
+write_state() {
+  local name="$1" key="$2" value="$3"
+  local d
+  d="$(state_dir "$name")"
+  mkdir -p "$d"
+  printf '%s\n' "$value" > "$d/$key"
+}
+
+clear_state() {
+  rm -rf "$(state_dir "$1")"
+}
+
+# ---------- ssh-key management ----------
+
+ensure_ssh_key_in_account() {
+  # Upload $SSH_KEY_PUBLIC to the Hetzner account under
+  # $HETZNIX_SSH_KEY_NAME if no key with that name exists. Returns
+  # quietly on success.
+  require_file "$SSH_KEY_PUBLIC"
+  local existing
+  existing="$(hc_json ssh-key list | jq -r --arg n "$HETZNIX_SSH_KEY_NAME" '.[] | select(.name == $n) | .id' || true)"
+  if [[ -n "$existing" ]]; then
+    return 0
+  fi
+  note "uploading $SSH_KEY_PUBLIC as hetzner ssh-key '$HETZNIX_SSH_KEY_NAME'"
+  hc ssh-key create --name "$HETZNIX_SSH_KEY_NAME" --public-key-from-file "$SSH_KEY_PUBLIC" >/dev/null
+}
+
+# ---------- wait helpers ----------
+
+wait_for_ssh() {
+  local ip="$1" user="${2:-root}" max_wait="${3:-180}"
+  local deadline=$(( SECONDS + max_wait ))
+  while (( SECONDS < deadline )); do
+    if ssh -o BatchMode=yes -o ConnectTimeout=3 \
+           -o StrictHostKeyChecking=accept-new \
+           -o UserKnownHostsFile="$state_root/.known_hosts" \
+           "$user@$ip" true 2>/dev/null; then
+      return 0
+    fi
+    sleep 3
+  done
+  die "timed out waiting for ssh on $ip after ${max_wait}s"
+}
+
+wait_for_server_off() {
+  local id="$1" max_wait="${2:-120}"
+  local deadline=$(( SECONDS + max_wait ))
+  while (( SECONDS < deadline )); do
+    local status
+    status="$(hc_json server describe "$id" | jq -r '.status')"
+    [[ "$status" == "off" ]] && return 0
+    sleep 3
+  done
+  die "server $id did not reach 'off' state after ${max_wait}s"
+}
+
+# ---------- server provisioning ----------
+
+find_base_snapshot() {
+  # Echoes the snapshot id, or empty if none.
+  hc_json image list --type snapshot \
+    | jq -r '.[] | select(.labels."hetznix-role" == "base") | .id' \
+    | head -n1
+}
+
+create_server_from_image() {
+  # create_server_from_image <name> <image-id-or-name>
+  local name="$1" image="$2"
+  ensure_ssh_key_in_account
+  local out
+  out="$(hc_json server create \
+    --name "$name" \
+    --type "$HETZNIX_TYPE" \
+    --location "$HETZNIX_LOCATION" \
+    --image "$image" \
+    --ssh-key "$HETZNIX_SSH_KEY_NAME" \
+    --label "hetznix-managed=true" \
+    --label "hetznix-name=$name" \
+    --start-after-create=true)"
+  local id ip
+  id="$(echo "$out" | jq -r '.server.id')"
+  ip="$(echo "$out" | jq -r '.server.public_net.ipv4.ip')"
+  write_state "$name" server_id "$id"
+  write_state "$name" ip "$ip"
+  write_state "$name" created_at "$(date -u +%FT%TZ)"
+  echo "$id $ip"
+}
+
+# ---------- subcommands ----------
+
+cmd_up() {
+  local name="$HETZNIX_NAME"
+  local flake=""
+  local from_scratch=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name)          name="$2"; shift 2 ;;
+      --flake)         flake="$2"; shift 2 ;;
+      --from-scratch)  from_scratch=1; shift ;;
+      -h|--help)
+        cat <<'EOF' >&2
+Usage: hetznix up --flake <ref> [--name N] [--from-scratch]
+
+  --flake <ref>   flake attribute to apply (e.g. '.#hetznerTest')
+  --name N        instance name (default: $HETZNIX_NAME)
+  --from-scratch  force full nixos-anywhere install, ignore any
+                  existing base snapshot
+EOF
+        return 0 ;;
+      *)               die "unknown arg: $1" ;;
+    esac
+  done
+  [[ -n "$flake" ]] || die "--flake is required"
+  require_env HCLOUD_TOKEN
+
+  if [[ -d "$(state_dir "$name")" ]] && [[ -f "$(state_dir "$name")/server_id" ]]; then
+    die "instance '$name' already exists (ip=$(read_state "$name" ip)). destroy it first or pick a different --name"
+  fi
+
+  local base_id=""
+  if (( ! from_scratch )); then
+    base_id="$(find_base_snapshot)"
+  fi
+
+  if [[ -n "$base_id" ]]; then
+    _up_from_snapshot "$name" "$flake" "$base_id"
+  else
+    if (( ! from_scratch )); then
+      note "no base snapshot found (label hetznix-role=base). falling back to full install."
+      note "run 'hetznix base save' once to speed up future runs."
+    fi
+    _up_from_scratch "$name" "$flake"
+  fi
+
+  local ip
+  ip="$(read_state "$name" ip)"
+  write_state "$name" flake "$flake"
+  note "ready: ssh admin@$ip"
+  note "       hetznix ssh --name $name"
+  note "       hetznix destroy --name $name"
+}
+
+_up_from_snapshot() {
+  local name="$1" flake="$2" snap_id="$3"
+  note "creating server '$name' from base snapshot $snap_id"
+  local id ip
+  read -r id ip <<< "$(create_server_from_image "$name" "$snap_id")"
+  note "server $id up at $ip; waiting for ssh"
+  wait_for_ssh "$ip" admin 180
+  note "ssh ok; running nixos-rebuild switch --target-host admin@$ip"
+  NIX_SSHOPTS="-o UserKnownHostsFile=$state_root/.known_hosts -o StrictHostKeyChecking=accept-new" \
+    nixos-rebuild switch \
+      --flake "$flake" \
+      --target-host "admin@$ip" \
+      --build-host localhost \
+      --use-remote-sudo \
+      --fast
+}
+
+_up_from_scratch() {
+  local name="$1" flake="$2"
+  note "creating server '$name' ($HETZNIX_IMAGE, full install)"
+  local id ip
+  read -r id ip <<< "$(create_server_from_image "$name" "$HETZNIX_IMAGE")"
+  note "server $id up at $ip; waiting for ssh as root"
+  wait_for_ssh "$ip" root 180
+  note "running nixos-anywhere for $flake"
+  nix run github:nix-community/nixos-anywhere -- \
+    --flake "$flake" \
+    "root@$ip"
+  note "nixos-anywhere completed; waiting for ssh as admin"
+  wait_for_ssh "$ip" admin 240
+}
+
+cmd_ssh() {
+  local name="$HETZNIX_NAME"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  local ip
+  ip="$(read_state "$name" ip)"
+  exec ssh -o UserKnownHostsFile="$state_root/.known_hosts" \
+           -o StrictHostKeyChecking=accept-new \
+           "admin@$ip" "$@"
+}
+
+cmd_destroy() {
+  local name="$HETZNIX_NAME"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      *) die "unknown arg: $1" ;;
+    esac
+  done
+  require_env HCLOUD_TOKEN
+  [[ -d "$(state_dir "$name")" ]] || die "no state for '$name'"
+  local id ip
+  id="$(read_state "$name" server_id)"
+  ip="$(read_state "$name" ip)"
+  note "deleting server $id ($ip)"
+  hc server delete "$id" >/dev/null
+  # Drop stale host-key entries so a recycled IP doesn't trip over
+  # its previous identity.
+  ssh-keygen -f "$state_root/.known_hosts" -R "$ip" >/dev/null 2>&1 || true
+  clear_state "$name"
+  note "done"
+}
+
+cmd_list() {
+  require_env HCLOUD_TOKEN
+  hc_json server list \
+    | jq -r '.[] | select(.labels."hetznix-managed" == "true") | [.name, .public_net.ipv4.ip, .status, .created] | @tsv' \
+    | column -t -s $'\t' || true
+}
+
+cmd_base() {
+  local sub="${1:-}"
+  shift || true
+  case "$sub" in
+    save)    _base_save "$@" ;;
+    refresh) _base_refresh "$@" ;;
+    show)    _base_show "$@" ;;
+    delete)  _base_delete "$@" ;;
+    *) die "usage: hetznix base {save|refresh|show|delete}" ;;
+  esac
+}
+
+_base_save() {
+  local flake=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --flake) flake="$2"; shift 2 ;;
+      *) die "unknown arg: $1" ;;
+    esac
+  done
+  require_env HCLOUD_TOKEN
+  require_file "$SSH_KEY_PUBLIC"
+
+  # Default: the bundled hetznix.nixosConfigurations.base. The
+  # flake input for hetznix itself is resolved at run time; consumers
+  # can override with their own base if they want (unusual).
+  : "${flake:=github:brett/hetznix#base}"
+
+  if [[ -n "$(find_base_snapshot)" ]]; then
+    die "a base snapshot already exists. use 'hetznix base refresh' to replace it, or 'hetznix base delete' first"
+  fi
+
+  local build_name="hetznix-base-builder-$$"
+  note "baking new base snapshot via '$flake'"
+  note "provisioning $build_name ($HETZNIX_IMAGE)"
+  local id ip
+  read -r id ip <<< "$(create_server_from_image "$build_name" "$HETZNIX_IMAGE")"
+  note "server $id up at $ip; waiting for ssh as root"
+  wait_for_ssh "$ip" root 180
+
+  note "running nixos-anywhere to install base"
+  HETZNIX_SSH_KEY="$(cat "$SSH_KEY_PUBLIC")" \
+    nix run github:nix-community/nixos-anywhere -- \
+      --flake "$flake" \
+      --impure \
+      "root@$ip"
+
+  note "waiting for ssh back as admin"
+  wait_for_ssh "$ip" admin 240
+
+  note "cleaning up the install system before snapshot"
+  ssh -o UserKnownHostsFile="$state_root/.known_hosts" \
+      -o StrictHostKeyChecking=accept-new \
+      "admin@$ip" 'sudo -n nix-collect-garbage -d && sudo -n journalctl --vacuum-size=10M' || true
+
+  note "powering off"
+  ssh -o UserKnownHostsFile="$state_root/.known_hosts" \
+      -o StrictHostKeyChecking=accept-new \
+      "admin@$ip" 'sudo -n poweroff' || true
+  wait_for_server_off "$id" 180
+
+  local commit
+  commit="$(git -C "$(dirname "$(readlink -f "$0")")/.." rev-parse HEAD 2>/dev/null || echo unknown)"
+
+  note "creating snapshot"
+  local snap_id
+  snap_id="$(hc_json server create-image "$id" \
+    --type snapshot \
+    --description "hetznix base snapshot" \
+    --label "hetznix-role=base" \
+    --label "hetznix-built-from=$flake" \
+    --label "hetznix-commit=$commit" \
+    | jq -r '.image.id')"
+  note "snapshot $snap_id created"
+
+  note "deleting builder server $id"
+  hc server delete "$id" >/dev/null
+  ssh-keygen -f "$state_root/.known_hosts" -R "$ip" >/dev/null 2>&1 || true
+  clear_state "$build_name"
+  note "base save done (snapshot id $snap_id)"
+}
+
+_base_refresh() {
+  local old
+  old="$(find_base_snapshot)"
+  if [[ -n "$old" ]]; then
+    note "deleting existing base snapshot $old"
+    hc image delete "$old" >/dev/null
+  fi
+  _base_save "$@"
+}
+
+_base_show() {
+  require_env HCLOUD_TOKEN
+  hc_json image list --type snapshot \
+    | jq -r '.[] | select(.labels."hetznix-role" == "base") | {id, created, description, labels} | .' \
+    || note "no base snapshot"
+}
+
+_base_delete() {
+  require_env HCLOUD_TOKEN
+  local id
+  id="$(find_base_snapshot)"
+  [[ -n "$id" ]] || { note "no base snapshot to delete"; return 0; }
+
+  # Warn if any running servers were created from this snapshot.
+  local users
+  users="$(hc_json server list \
+    | jq -r --arg id "$id" '.[] | select(.image.id == ($id | tonumber)) | .name' || true)"
+  if [[ -n "$users" ]]; then
+    note "warning: snapshot $id is in use by:"
+    while IFS= read -r line; do
+      printf '  %s\n' "$line" >&2
+    done <<< "$users"
+  fi
+
+  hc image delete "$id" >/dev/null
+  note "deleted base snapshot $id"
+}
+
+# ---------- main dispatch ----------
 
 usage() {
   cat >&2 <<'EOF'
@@ -16,34 +449,39 @@ Usage: hetznix <command> [args]
 
 Instance lifecycle:
   up --flake <url#attr> [--name N] [--from-scratch]
-  ssh [--name N]
+  ssh [--name N] [-- cmd...]
   destroy [--name N]
   list
 
 Base snapshot:
   base save [--flake <url#attr>]
-  base refresh
+  base refresh [--flake <url#attr>]
   base show
   base delete
 
-  --help         show this message
-
 Environment:
-  HCLOUD_TOKEN       Hetzner Cloud API token (required)
-  SSH_KEY_PUBLIC     path to SSH pubkey to authorize (default: ~/.ssh/id_ed25519.pub)
-  HETZNIX_TYPE       Hetzner server type (default: cpx11)
-  HETZNIX_LOCATION   datacenter location (default: hel1)
-  HETZNIX_NAME       default instance name (default: hetznix-test)
+  HCLOUD_TOKEN         Hetzner Cloud API token (required)
+  SSH_KEY_PUBLIC       path to ssh pubkey to authorize (default: ~/.ssh/id_ed25519.pub)
+  HETZNIX_TYPE         Hetzner server type (default: cpx11)
+  HETZNIX_LOCATION     datacenter location (default: hel1)
+  HETZNIX_IMAGE        fallback base image for full install (default: debian-12)
+  HETZNIX_NAME         default instance name (default: hetznix-test)
+  HETZNIX_SSH_KEY_NAME name for the uploaded hcloud ssh-key (default: hetznix)
 EOF
 }
 
-case "${1:-}" in
-  -h|--help|help|"")
-    usage
-    ;;
-  *)
-    echo "hetznix: subcommand not yet implemented: $*" >&2
-    echo "hetznix: this is the bootstrap stub; see beads hetznix-4uw onwards." >&2
-    exit 64
-    ;;
-esac
+main() {
+  local cmd="${1:-}"
+  shift || true
+  case "$cmd" in
+    up)       cmd_up "$@" ;;
+    ssh)      cmd_ssh "$@" ;;
+    destroy)  cmd_destroy "$@" ;;
+    list)     cmd_list "$@" ;;
+    base)     cmd_base "$@" ;;
+    -h|--help|help|"") usage ;;
+    *)        die "unknown command: $cmd (try --help)" ;;
+  esac
+}
+
+main "$@"
