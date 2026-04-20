@@ -32,13 +32,17 @@
 
       # NixOS modules that consumer flakes import.
       nixosModules = {
-        # The Hetzner-specific bits (disko, boot, console). Always wanted.
+        # The Hetzner-specific bits (disko config + grub + serial
+        # console). Requires disko.nixosModules.disko to be imported
+        # alongside it; 'base' below pulls that in transitively so
+        # consumers typically import 'base' instead.
         hetzner-base = ./lib/hetzner-base.nix;
 
-        # The project-agnostic base: OpenSSH, admin user, nix-flakes,
-        # minimal tooling. Composes with hetzner-base.
-        base = {
+        # The full stack a consumer wants: disko + hetzner-base +
+        # base.nix (ssh, admin, nix-flakes) + first-boot-reset.
+        base = { ... }: {
           imports = [
+            disko.nixosModules.disko
             self.nixosModules.hetzner-base
             ./lib/base.nix
             ./lib/first-boot-reset.nix
