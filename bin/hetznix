@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# hetznix — spin up ephemeral NixOS hosts on Hetzner Cloud
+#
+# Subcommands are filled in by hetznix-4uw through hetznix-b7i. This
+# bootstrap stub prints usage and exits with a clear "not yet
+# implemented" message so 'nix run hetznix' reports meaningfully
+# during development.
+
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+hetznix — ephemeral NixOS hosts on Hetzner Cloud
+
+Usage: hetznix <command> [args]
+
+Instance lifecycle:
+  up --flake <url#attr> [--name N] [--from-scratch]
+  ssh [--name N]
+  destroy [--name N]
+  list
+
+Base snapshot:
+  base save [--flake <url#attr>]
+  base refresh
+  base show
+  base delete
+
+  --help         show this message
+
+Environment:
+  HCLOUD_TOKEN       Hetzner Cloud API token (required)
+  SSH_KEY_PUBLIC     path to SSH pubkey to authorize (default: ~/.ssh/id_ed25519.pub)
+  HETZNIX_TYPE       Hetzner server type (default: cpx11)
+  HETZNIX_LOCATION   datacenter location (default: hel1)
+  HETZNIX_NAME       default instance name (default: hetznix-test)
+EOF
+}
+
+case "${1:-}" in
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    echo "hetznix: subcommand not yet implemented: $*" >&2
+    echo "hetznix: this is the bootstrap stub; see beads hetznix-4uw onwards." >&2
+    exit 64
+    ;;
+esac
